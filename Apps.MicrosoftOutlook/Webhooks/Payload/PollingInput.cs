@@ -17,7 +17,7 @@ public class PollingInput
 
     [Display("Message folder")]
     [FileDataSource(typeof(MailFolderDataSourceHandler))]
-    public string? MailFolderId { get; set; }
+    public IEnumerable<string>? MailFolderId { get; set; }
 
     [Display("Content contains")]
     public string? ContentContains { get; set; }

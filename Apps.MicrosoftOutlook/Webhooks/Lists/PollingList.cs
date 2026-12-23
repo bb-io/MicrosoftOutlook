@@ -1,4 +1,5 @@
-﻿using Apps.MicrosoftOutlook.Utils;
+﻿using System.Globalization;
+using Apps.MicrosoftOutlook.Utils;
 using Apps.MicrosoftOutlook.Webhooks.Memory;
 using Apps.MicrosoftOutlook.Webhooks.Payload;
 using Blackbird.Applications.Sdk.Common;
@@ -43,7 +44,7 @@ public class PollingList(InvocationContext invocationContext) : BaseInvocable(in
         }
 
         var memory = LastEmailMemoryTracker.Normalize(request.Memory, utcNow);
-        var receivedMessages = await GetMessagesReceivedSince(memory, input.MailFolderId, withAttachments);
+        var receivedMessages = await GetMessagesReceivedSince(memory, utcNow, input.MailFolderId, withAttachments);
         var unseenEmails = LastEmailMemoryTracker.ExcludeAlreadySeen(
             receivedMessages.Select(message => new ReceivedMessageDto(message)), memory);
         var unseenIds = unseenEmails.Select(email => email.MessageId).ToHashSet();
@@ -61,28 +62,43 @@ public class PollingList(InvocationContext invocationContext) : BaseInvocable(in
         };
     }
 
-    private async Task<List<Message>> GetMessagesReceivedSince(LastEmailMemory memory, string? mailFolderId,
-        bool withAttachments)
+    private async Task<List<Message>> GetMessagesReceivedSince(LastEmailMemory memory, DateTime receivedUntilUtc,
+        IEnumerable<string>? mailFolderIds, bool withAttachments)
     {
         var client = new MicrosoftOutlookClient(InvocationContext.AuthenticationCredentialsProviders);
-        var requestFilter = LastEmailMemoryTracker.BuildNewEmailsFilter(memory);
+
+        // Folders are read one after another and share one memory, so all of them are cut off at the same moment.
+        // Otherwise a newer email in a later folder could move the memory past an email that just landed in an earlier one.
+        var requestFilter = $"{LastEmailMemoryTracker.BuildNewEmailsFilter(memory)} and receivedDateTime le " +
+                            receivedUntilUtc.ToString("o", CultureInfo.InvariantCulture);
+
+        var selectedFolderIds = mailFolderIds?.Where(id => !string.IsNullOrWhiteSpace(id)).Distinct().ToList() ?? [];
+
+        // A null folder ID stands for the whole mailbox.
+        List<string?> foldersToRead = selectedFolderIds.Count > 0 ? [.. selectedFolderIds] : [null];
         var messagesList = new List<Message>();
-        var skipMessagesAmount = 0;
-        MessageCollectionResponse? messages;
 
-        do
+        foreach (var mailFolderId in foldersToRead)
         {
-            messages = await GetMessagesPage(client, mailFolderId, requestFilter, skipMessagesAmount, withAttachments);
-            if (messages?.Value != null)
-                messagesList.AddRange(messages.Value);
+            var skipMessagesAmount = 0;
+            MessageCollectionResponse? messages;
 
-            skipMessagesAmount += MessagesPageSize;
+            do
+            {
+                messages = await GetMessagesPage(client, mailFolderId, requestFilter, skipMessagesAmount,
+                    withAttachments);
+                if (messages?.Value != null)
+                    messagesList.AddRange(messages.Value);
+
+                skipMessagesAmount += MessagesPageSize;
+            }
+            while (messages?.OdataNextLink != null);
         }
-        while (messages?.OdataNextLink != null);
 
         return messagesList
             .GroupBy(message => message.Id)
             .Select(group => group.First())
+            .OrderBy(message => message.ReceivedDateTime)
             .ToList();
     }
 
